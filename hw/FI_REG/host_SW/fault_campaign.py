@@ -699,12 +699,14 @@ def run(args, logger):
                 break
 
             logger.warning(f'Invoke failed at step {batch_exec}/{n_inputs}. Restarting target and reconnecting...')
+
             try:
                 runner.disconnect()
             except Exception as exc:
                 logger.warning(f'Error while disconnecting runner: {exc}')
             runner, session = None, None
             sleep(0.5)
+            break
 
             if not restart_target(logger):
                 logger.error('Failed to restart the target.')
