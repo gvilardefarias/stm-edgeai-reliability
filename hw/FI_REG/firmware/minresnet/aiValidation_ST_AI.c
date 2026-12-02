@@ -27,7 +27,7 @@
 
 #define FI_CAMPAIGN 1
 
-#define FC_F_NB 1000
+#define FC_F_NB 500
 
 #if !defined(USE_OBSERVER)
 #define USE_OBSERVER         1 /* 0: remove the registration of the user CB to evaluate the inference time by layer */

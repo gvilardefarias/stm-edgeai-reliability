@@ -8,3 +8,10 @@ MODIFICATIONS OF INITIAL TEMPLATE
 		-	app folder
 
 FAULT INJECTION FLOW
+
+set in app_stellar-studio-ai.h
+#define DEF_DATA_IN \
+		__attribute__((section(".dtcm"))) STAI_ALIGNED(32) static uint8_t data_in_1[STAI_MNETWORK_IN_1_SIZE_BYTES]; \
+  stai_ptr data_ins[] = { \
+    data_in_1, \
+  }; \

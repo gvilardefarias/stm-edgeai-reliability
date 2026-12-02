@@ -34,6 +34,9 @@ _Static_assert(STAI_MNETWORK_IN_1_SIZE_BYTES >= STAI_NETWORK_IN_1_SIZE_BYTES,
 _Static_assert(FI_LAYERS_US > FI_LAYERS_MIN_US, "FI_LAYERS_US must be greater than FI_LAYERS_MIN_US");
 
 #define FI_SRAM_BASE       0x24000000U
+#define FI_DTCM_BASE       0x20000000U
+#define FI_DTCM_SIZE       0x00010000U           /* 64 KiB (core1_dtcm_dir) */
+#define FI_DTCM_RASR       ARM_MPU_RASR(1U, ARM_MPU_AP_RO, 1U, 0U, 0U, 0U, 0x00U, ARM_MPU_REGION_SIZE_64KB)
 
 extern uint8_t __main_stack_base__[];     /* linker script symbols */
 extern uint8_t __process_stack_end__[];
@@ -58,11 +61,12 @@ static uint32_t fi_layers_min_ticks = 0U; /* FI_LAYERS_MIN_US in TIM2 ticks */
 static uint32_t fi_layers_ticks = 0U;     /* FI_LAYERS_US in TIM2 ticks */
 static uint32_t fi_timeout_ticks = 0U;    /* FI_TIMEOUT_US in TIM2 ticks */
 
-/* Network input [fi_in_a, fi_in_b) and MPU region 7 that protects it (read-only). */
+/* Network input range [fi_in_a, fi_in_b), MPU region 7 (input RO) and DTCM RO region. */
 static uint32_t fi_in_a = 0U;
 static uint32_t fi_in_b = 0U;
-static uint32_t fi_in_rasr = 0U;          /* 0 = input not protected */
+static uint32_t fi_in_rasr = 0U;          /* 0 = input not protected via region 7 */
 static uint32_t fi_in_ready = 0U;         /* input range computed */
+static uint32_t fi_dtcm_rnr = 0xFFFFFFFFU;/* MPU region protecting DTCM read-only */
 
 /* Layer list of the network (ids in execution order), for crash recovery. */
 static const stai_network_details *fi_details = NULL;
@@ -154,11 +158,12 @@ static uint32_t fi_mpu_cover_in(uint32_t rnr, uint32_t a, uint32_t b, uint32_t a
 }
 
 /* Up to 2 enabled regions STRICTLY inside [a, b) with permission 'ap'.
+ * Returns the number of regions programmed (0, 1, or 2).
  * When prefer_lo != 0, the second region prioritizes the lower uncovered gap
  * [a, lo1) (e.g. _context_network immediately after activations_1) unless the
  * upper gap is substantially larger (> 512 B). */
-static void fi_mpu_cover_in2(uint32_t rnr_a, uint32_t rnr_b, uint32_t a, uint32_t b,
-                             uint32_t ap, uint32_t prefer_lo) {
+static uint32_t fi_mpu_cover_in2(uint32_t rnr_a, uint32_t rnr_b, uint32_t a, uint32_t b,
+                                 uint32_t ap, uint32_t prefer_lo) {
     uint32_t base1, lo1, hi1, rasr1;
     uint32_t base_l, lo_l, hi_l, rasr_l;
     uint32_t base_r, lo_r, hi_r, rasr_r;
@@ -168,7 +173,7 @@ static void fi_mpu_cover_in2(uint32_t rnr_a, uint32_t rnr_b, uint32_t a, uint32_
     if (rasr1 == 0U) {
         ARM_MPU_ClrRegion(rnr_a);
         ARM_MPU_ClrRegion(rnr_b);
-        return;
+        return 0U;
     }
     ARM_MPU_SetRegion(ARM_MPU_RBAR(rnr_a, base1), rasr1);
 
@@ -179,12 +184,16 @@ static void fi_mpu_cover_in2(uint32_t rnr_a, uint32_t rnr_b, uint32_t a, uint32_
 
     if ((prefer_lo != 0U) && (cov_l > 0U) && (cov_r <= 512U)) {
         ARM_MPU_SetRegion(ARM_MPU_RBAR(rnr_b, base_l), rasr_l);
+        return 2U;
     } else if ((cov_l >= cov_r) && (cov_l > 0U)) {
         ARM_MPU_SetRegion(ARM_MPU_RBAR(rnr_b, base_l), rasr_l);
+        return 2U;
     } else if (cov_r > 0U) {
         ARM_MPU_SetRegion(ARM_MPU_RBAR(rnr_b, base_r), rasr_r);
+        return 2U;
     } else {
         ARM_MPU_ClrRegion(rnr_b);
+        return 1U;
     }
 }
 
@@ -199,28 +208,51 @@ static void fi_mpu_cover_in2(uint32_t rnr_a, uint32_t rnr_b, uint32_t a, uint32_
  *        gnetworks, UART/TIM/SYSTICK drivers)
  *   5: PSP frames above fi_sp_top (callers of the network), read-only - set by fi_run_protected
  *   6: errno (written by math functions), read/write (overrides regions 3-4)
- *   7: network input, read-only (overrides region 0) - enabled by fi_mpu_on */
+ *   7: network input, read-only (overrides region 0) - enabled by fi_mpu_on (unless used for DTCM)
+ *   8 (or unused slot on 8-region MPU): whole 64 KB DTCM (0x20000000), read-only & XN
+ *        (prevents bit-26 SRAM->DTCM flips from corrupting FI globals or DTCM input) */
 static void fi_mpu_init(void) {
-    const uint32_t act     = (uint32_t)data_activations[0];
-    const uint32_t act_end = act + STAI_NETWORK_ACTIVATION_1_SIZE_BYTES;
+    const uint32_t act       = (uint32_t)data_activations[0];
+    const uint32_t act_end   = act + STAI_NETWORK_ACTIVATION_1_SIZE_BYTES;
+    const uint32_t n_regions = (MPU->TYPE & MPU_TYPE_DREGION_Msk) >> MPU_TYPE_DREGION_Pos;
+    uint32_t rnr, used_lo, used_hi;
 
     MPU->CTRL = 0U;
     __DSB(); __ISB();
 
+    for (rnr = 0U; rnr < n_regions; rnr++) {
+        ARM_MPU_ClrRegion(rnr);
+    }
+
     ARM_MPU_SetRegion(ARM_MPU_RBAR(0U, FI_SRAM_BASE),
         ARM_MPU_RASR(0U, ARM_MPU_AP_FULL, 1U, 0U, 1U, 1U, 0x00U, ARM_MPU_REGION_SIZE_256KB));
-    fi_mpu_cover_in2(1U, 2U, FI_SRAM_BASE, act, ARM_MPU_AP_RO, 0U);
-    fi_mpu_cover_in2(3U, 4U, act_end, (uint32_t)__main_stack_base__, ARM_MPU_AP_RO, 1U);
+    used_lo = fi_mpu_cover_in2(1U, 2U, FI_SRAM_BASE, act, ARM_MPU_AP_RO, 0U);
+    used_hi = fi_mpu_cover_in2(3U, 4U, act_end, (uint32_t)__main_stack_base__, ARM_MPU_AP_RO, 1U);
     ARM_MPU_ClrRegion(5U);
     (void) fi_mpu_cover(6U, (uint32_t)&errno, (uint32_t)&errno + sizeof(errno), ARM_MPU_AP_FULL, 1U);
     ARM_MPU_ClrRegion(7U);
+
+    if (n_regions > 8U) {
+        fi_dtcm_rnr = 8U;
+    } else if (used_lo < 2U) {
+        fi_dtcm_rnr = 2U;
+    } else if (used_hi < 2U) {
+        fi_dtcm_rnr = 4U;
+    } else {
+        fi_dtcm_rnr = 7U;
+    }
+    if (fi_dtcm_rnr < n_regions) {
+        ARM_MPU_SetRegion(ARM_MPU_RBAR(fi_dtcm_rnr, FI_DTCM_BASE), FI_DTCM_RASR);
+    }
 }
 /* Turns the protection on: only the stack below fi_sp_top stays writable,
  * SysTick (4) and UART (5) masked, TIM2 (2) not.
  * MEMFAULTENA stays 0: the fault escalates to HardFault -> fi_fault_dispatch. */
 static void fi_mpu_on(void) {
-    MPU->RNR  = 7U;
-    MPU->RASR = (fi_in_read != 0U) ? fi_in_rasr : 0U;
+    if (fi_dtcm_rnr != 7U) {
+        MPU->RNR  = 7U;
+        MPU->RASR = (fi_in_read != 0U) ? fi_in_rasr : 0U;
+    }
 
     __set_BASEPRI(4U << (8U - __NVIC_PRIO_BITS));
     MPU->CTRL = MPU_CTRL_PRIVDEFENA_Msk | MPU_CTRL_ENABLE_Msk;
@@ -309,14 +341,18 @@ static void fi_event_cb(void *cookie, const stai_event_type type, const void *pa
     /* Unconditionally stop FI before inspecting 'type': even if a late flip at
      * layer exit corrupts 'type', TIM2 (when waiting for flip) and MPU are still
      * cleanly turned off. In campaign mode (fi_user_cb == NULL), keep the watchdog
-     * running across layer boundaries so hangs between layers are also caught. */
-    fi_node_idx = 0U;                            /* first: prevents any flip in fi_dispatch() */
-    __DSB();
+     * running across layer boundaries so hangs between layers are also caught.
+     * Mask IRQs briefly so MPU is disabled before writing fi_node_idx in RO DTCM
+     * without opening a TIM2 preemption window. */
+    __disable_irq();
     if ((fi_phase != FI_WATCHDOG) || (fi_user_cb != NULL)) {
         fi_timer_pause();                        /* stops TIM2 while the MPU is still on */
         __DSB();
     }
-    fi_mpu_off();                                /* now the observer can write */
+    fi_mpu_off();                                /* now DTCM and observer SRAM are writable */
+    fi_node_idx = 0U;                            /* prevents any flip in fi_dispatch() */
+    __DSB();
+    __enable_irq();
 
     if (fi_user_cb != NULL) {
         fi_user_cb(cookie, type, payload);
@@ -385,8 +421,14 @@ static void fi_input_init(stai_ptr network) {
     if (stai_mnetwork_get_inputs(network, ins) != STAI_SUCCESS) {
         return;                                  /* input not protected */
     }
-    fi_in_a    = (uint32_t)ins[0];
-    fi_in_b    = fi_in_a + STAI_NETWORK_IN_1_SIZE_BYTES;
+    fi_in_a = (uint32_t)ins[0];
+    fi_in_b = fi_in_a + STAI_NETWORK_IN_1_SIZE_BYTES;
+    if ((fi_dtcm_rnr == 7U) ||
+        ((fi_in_a >= FI_DTCM_BASE) && (fi_in_b <= (FI_DTCM_BASE + FI_DTCM_SIZE)))) {
+        /* Region 7 is reserved for DTCM, or input already lives in RO DTCM. */
+        fi_in_rasr = 0U;
+        return;
+    }
     fi_in_rasr = fi_mpu_cover_in(7U, fi_in_a, fi_in_b, ARM_MPU_AP_RO);
 }
 
@@ -405,12 +447,15 @@ stai_return_code fi_run_protected(stai_ptr network) {
 
     ret = __real_stai_mnetwork_run(network);
 
-    /* Ensure TIM2 and MPU are off before returning to caller stack frames. */
+    /* Ensure TIM2 and MPU are off before clearing DTCM state and returning to
+     * caller stack frames (even if a fault caused a layer to skip NODE_STOP). */
+    __disable_irq();
+    fi_timer_disarm();
+    fi_mpu_off();
     fi_phase = FI_IDLE;
     fi_node_idx = 0U;
     __DSB();
-    fi_timer_disarm();
-    fi_mpu_off();
+    __enable_irq();
 
     return ret;
 }
@@ -488,11 +533,13 @@ stai_return_code __wrap_stai_mnetwork_run(stai_ptr network) {
         uint32_t idx = fi_node_idx;
         uint32_t i;
 
+        __disable_irq();
+        fi_timer_disarm();
+        fi_mpu_off();
         fi_phase = FI_IDLE;
         fi_node_idx = 0U;
         __DSB();
-        fi_timer_disarm();
-        fi_mpu_off();
+        __enable_irq();
         fi_in_inference = 0U;
 
         fi_complete_events(idx);                 /* complete sequence for the observer */
@@ -504,13 +551,15 @@ stai_return_code __wrap_stai_mnetwork_run(stai_ptr network) {
         ret = STAI_SUCCESS;                      /* the validation goes on */
     }
 
-    /* Stop TIM2 and disable MPU before clearing fi_in_inference so any late
-     * fault while MPU is still enabled is recovered rather than halting. */
+    /* Stop TIM2 and disable MPU before clearing DTCM state and fi_in_inference
+     * so any late fault while MPU is still enabled is recovered rather than halting. */
+    __disable_irq();
+    fi_timer_disarm();
+    fi_mpu_off();
     fi_phase = FI_IDLE;
     fi_node_idx = 0U;
     __DSB();
-    fi_timer_disarm();
-    fi_mpu_off();
+    __enable_irq();
     fi_in_inference = 0U;
     fi_n_runs++;
 
@@ -542,9 +591,17 @@ static uint32_t fi_abort(fi_exc_frame_t *frame, uint32_t exc_ret) {
  * s16_s31: copy of S16-S31
  * exc_ret: EXC_RETURN value (LR at interrupt beginning) */
 void fi_dispatch(fi_exc_frame_t *frame, uint32_t *r4_r11, uint32_t exc_ret, uint32_t *s16_s31) {
+    /* DTCM is read-only under the MPU; bypass MPU while this ISR updates
+     * fi_record/fi_log/fi_phase/xs_state and restore it on non-abort return. */
+    const uint32_t saved_mpu = MPU->CTRL;
+    MPU->CTRL = 0U;
+    __DSB(); __ISB();
+
     __tim_serve_interrupt(&DRV_TIM2);            /* update ack */
 
     if (fi_in_inference == 0U) {
+        MPU->CTRL = saved_mpu;
+        __DSB(); __ISB();
         return;                                  /* inference finished: no flip nor abort */
     }
     if (fi_phase == FI_WATCHDOG) {               /* FI_TIMEOUT_US of computation after the flip */
@@ -554,10 +611,12 @@ void fi_dispatch(fi_exc_frame_t *frame, uint32_t *r4_r11, uint32_t exc_ret, uint
 
         fi_log.abort_cause = FI_ABORT_HANG;
 
-        (void)fi_abort(frame, exc_ret);
+        (void)fi_abort(frame, exc_ret);          /* leaves MPU off for wrapper recovery */
         return;
     }
     if ((fi_phase != FI_WAIT_FLIP) || (fi_node_idx == 0U)) {
+        MPU->CTRL = saved_mpu;
+        __DSB(); __ISB();
         return;                                  /* outside a layer: no flip */
     }
 
@@ -600,6 +659,9 @@ void fi_dispatch(fi_exc_frame_t *frame, uint32_t *r4_r11, uint32_t exc_ret, uint
     fi_phase = FI_WATCHDOG;
     fi_timer_arm(fi_timeout_ticks);
     fi_timer_resume();                           /* we are inside a layer */
+
+    MPU->CTRL = saved_mpu;
+    __DSB(); __ISB();
 }
 
 /* Fault (BusFault/UsageFault/MemManage escalated to HardFault) during
