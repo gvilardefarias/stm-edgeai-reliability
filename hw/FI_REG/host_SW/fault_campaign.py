@@ -685,6 +685,7 @@ def run(args, logger):
             warm_started = False
 
         ai_outputs = []
+        n_resets = 0
         while True:
             logger.info(f'Starting fault injection campaign at step {batch_exec}/{n_inputs}')
 
@@ -706,15 +707,20 @@ def run(args, logger):
                 logger.warning(f'Error while disconnecting runner: {exc}')
             runner, session = None, None
             sleep(0.5)
-            break
 
-            if not restart_target(logger):
-                logger.error('Failed to restart the target.')
-                print('Error: Failed to restart the target. Exiting fault injection campaign.')
-                break
+            # The firmware resets itself (NVIC_SystemReset in fi_fault_dispatch) on an
+            # unrecoverable fault: no OpenOCD needed, just wait for the reboot and reconnect.
+            # Use --openocd-restart to reflash/reset with OpenOCD instead (paths in restart_target).
+            n_resets += 1
+            logger.warning(f'Target reset #{n_resets} at step {batch_exec}/{n_inputs}.')
+            if args.openocd_restart:
+                if not restart_target(logger):
+                    logger.error('Failed to restart the target.')
+                    print('Error: Failed to restart the target. Exiting fault injection campaign.')
+                    break
+                logger.info('Target restarted successfully.')
 
-            logger.info('Target restarted successfully.')
-            print(f'Target restarted successfully. Reconnecting to continue fault injection campaign at step {batch_exec}/{n_inputs}.')
+            print(f'Target reset #{n_resets}. Reconnecting to continue fault injection campaign at step {batch_exec}/{n_inputs}.')
 
             max_reconnect_attempts = 10
             for attempt in range(1, max_reconnect_attempts + 1):
@@ -733,6 +739,8 @@ def run(args, logger):
                 logger.info('Loading data... ihex={}'.format(args.ihex))
                 session.extension(name=session.name, cmd='write', ihex=args.ihex)
 
+        logger.info(f'Target resets during the campaign: {n_resets}')
+        print(f'Target resets during the campaign: {n_resets}')
         ai_outputs = np.array(ai_outputs, dtype=object)
         
         if warm_started:
@@ -803,6 +811,9 @@ def main():
     parser.add_argument('--f-inputs', type=int, default=None,
                         help="Number of input batches to randomly sample (with replacement) during fault injection")
     parser.add_argument('--f-inject', action='store_true', help="Enable fault injection")
+    parser.add_argument('--openocd-restart', action='store_true',
+                        help="After a failure, reflash/reset the board with OpenOCD (paths in restart_target) "
+                             "instead of waiting for the firmware self-reset")
     args = parser.parse_args()
     logging.basicConfig(format='%(message)s', stream=sys.stdout,
                         level=os.environ.get("LOGLEVEL", "DEBUG" if args.debug else "INFO"))

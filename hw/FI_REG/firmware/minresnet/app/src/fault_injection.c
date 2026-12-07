@@ -464,7 +464,7 @@ stai_return_code fi_run_protected(stai_ptr network) {
  * inference so a bit flip in a small layer that does not push/pop them cannot
  * leak into __wrap_stai_mnetwork_run() or aiPbCmdNNRun(). */
 __attribute__((naked, noinline))
-static stai_return_code fi_run_isolated(stai_ptr network) {
+static stai_return_code fi_run_isolated(stai_ptr network __attribute__((unused))) {   /* passed in R0 to fi_run_protected */
     __asm volatile (
         "PUSH   {R3, R4-R11, LR} \n"   /* 40 B: 8-byte aligned */
         "VPUSH  {S16-S31}        \n"   /* 64 B: 8-byte aligned */
@@ -686,8 +686,10 @@ void fi_fault_dispatch(fi_exc_frame_t *frame, uint32_t exc_ret) {
             return;                              /* exception return -> fi_abort_to_wrapper */
         }
     }
-    for (;;) {                                   /* unrecoverable fault */
-    }
+    /* Unrecoverable fault (outside the inference, stack error, or not in thread mode):
+     * reset the board instead of hanging. It reboots from flash in validation mode;
+     * the host script sees a timeout, reconnects and goes on with the campaign. */
+    NVIC_SystemReset();
 }
 
 __attribute__((naked)) void HardFault_Handler(void) {
