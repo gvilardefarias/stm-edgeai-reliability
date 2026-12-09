@@ -14,6 +14,7 @@ Typical ai_runner example
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import subprocess
+import time
 import sys
 import os
 import argparse
@@ -526,11 +527,11 @@ def restart_target(logger):
     """Reload and reset the target firmware with OpenOCD."""
     command = [
         r'C:\StellarStudio-8.0\openocd\bin\openocd.exe',
-        '-d0',
+        '-d2',
         '-s', r'C:\StellarStudio-8.0\openocd\scripts',
-        '-f', r'board\sr5e1_evb.cfg',
-        '-c',
-        r'program C:/Users/user/Documents/SR5E1_AI_Demo_7000P.elf reset exit',
+        '-c', 'set RESET_PULSE_MS 500',
+        '-c', 'set POST_RESET_DELAY_MS 200',
+        '-f', r'utility/sr5e1_evb_HARD_RESET.cfg',
     ]
 
     logger.info('Restarting the target firmware with OpenOCD...')
@@ -577,7 +578,7 @@ def run(args, logger):
 
     logger.info(f'Running ai_checker v{__VERSION__}..')
 
-#    restart_target(logger)
+    #restart_target(logger)
 
     inputs = None
     if args.valinput and os.path.isfile(args.valinput):
@@ -707,6 +708,7 @@ def run(args, logger):
                 logger.warning(f'Error while disconnecting runner: {exc}')
             runner, session = None, None
             sleep(0.5)
+            
 
             # The firmware resets itself (NVIC_SystemReset in fi_fault_dispatch) on an
             # unrecoverable fault: no OpenOCD needed, just wait for the reboot and reconnect.
